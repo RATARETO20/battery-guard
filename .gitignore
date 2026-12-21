@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+
+# PyInstaller / збірка
+build/
+dist/
+*.spec
+
+# Секрети та конфіги
+.env
+.env.*
+
+# Логи та тимчасові файли
+*.log
+*.tmp
+*.temp
+*.bak
+*.swp
+*~
+Thumbs.db
+Desktop.ini
