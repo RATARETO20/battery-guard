@@ -1,8 +1,10 @@
 """HID battery readers ported from krisgfx9/Wireless-Device-Battery-Monitor.
 
 Supported devices:
-  1. Attack Shark R1 (2.4 GHz Xenta dongle, VID 0x1D57)
-     - Ported from src/drivers/misc_mice.cpp and src/drivers/xenta_protocol.cpp
+  1. Attack Shark / Xenta mice (2.4 GHz dongle or cable, VID 0x1D57)
+     - Ported from src/drivers/misc_mice.cpp
+     - Models: R1, X6, X11 / X11 SE / X11 Pro, X8 SE / Plus / Pro,
+       X3 Max, V3 Pro, V6 (plus IO Nova SE, Press Play Atlas)
      - Dongles: FA60, FA61, FA65 (cables: FA55, 2155, 2015)
      - Push-only 5-byte input report on usage page 0x000A (or FF00:0001 on FA65):
          [0x03, model, event, state, level]
@@ -11,7 +13,14 @@ Supported devices:
      - State: 0x01 discharging, 0x02 full, 0x03 charging.
      - Requires two consecutive identical frames to filter the false 100% on link-up.
 
-  2. MCHOSE V9 PRO (2.4 GHz dongle)
+  2. MCHOSE mice (2.4 GHz dongle or cable, VID 0x5253 / 0x3837 / 0x0BDA:0x4762)
+     - Ported from src/drivers/mchose.cpp
+     - Models: L7 / L7 Pro / L7 Ultra / L7 Ultra+, M7 / M7 Ultra,
+       A7 / A7 Ultra, K7 / K7 Ultra, A5 V2 Ultra, A5 Ultra
+     - Vendor collection FF01:0001, 65-byte feature report 0x12 (or 0x11)
+       with all payload bytes inverted (^ 0xFF).
+
+  3. MCHOSE headsets (2.4 GHz dongle)
      - Primary: 1st-gen V9 / V9 PRO (VID 0x291D, PID 0x385D, BLK protocol)
        Ported from src/drivers/mchose_v9pro.cpp
        Collection FF90:0001, 64-byte reports, report ID 0x55:
@@ -138,13 +147,18 @@ class _WinOverlappedHid:
             ("hEvent", wintypes.HANDLE),
         ]
 
-    def __init__(self, path: bytes | str, read_only: bool = True) -> None:
+    def __init__(self, path: bytes | str, read_only: bool = True, feature_only: bool = False) -> None:
         if sys.platform != "win32":
             raise OSError("Win32 overlapped HID is Windows-only")
         self._k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         self._hid = ctypes.WinDLL("hid", use_last_error=True)
         self._setup_signatures()
-        access = self.GENERIC_READ if read_only else (self.GENERIC_READ | self.GENERIC_WRITE)
+        if feature_only:
+            access = 0
+        elif read_only:
+            access = self.GENERIC_READ
+        else:
+            access = self.GENERIC_READ | self.GENERIC_WRITE
         path_str = path.decode("utf-8", errors="ignore") if isinstance(path, bytes) else path
         handle = self._k32.CreateFileW(
             path_str,
@@ -219,6 +233,10 @@ class _WinOverlappedHid:
         h.HidP_GetCaps.restype = ctypes.c_long
         h.HidD_FlushQueue.argtypes = [wintypes.HANDLE]
         h.HidD_FlushQueue.restype = wintypes.BOOLEAN
+        h.HidD_SetFeature.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.ULONG]
+        h.HidD_SetFeature.restype = wintypes.BOOLEAN
+        h.HidD_GetFeature.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.ULONG]
+        h.HidD_GetFeature.restype = wintypes.BOOLEAN
 
     def _query_caps(self) -> tuple[int, int, int]:
         if not self._handle:
@@ -310,6 +328,24 @@ class _WinOverlappedHid:
         finally:
             self._k32.CloseHandle(event)
 
+    def set_feature(self, data: bytes) -> bool:
+        if not self._handle or not data:
+            return False
+        target_len = self.feat_len if self.feat_len > 0 else len(data)
+        padded = data[:target_len].ljust(target_len, b"\x00")
+        buf = (ctypes.c_ubyte * target_len).from_buffer_copy(padded)
+        return bool(self._hid.HidD_SetFeature(self._handle, buf, target_len))
+
+    def get_feature(self, report_id: int, length: int = 0) -> list[int]:
+        if not self._handle:
+            return []
+        buf_size = self.feat_len if self.feat_len > 0 else max(length, 65)
+        buf = (ctypes.c_ubyte * buf_size)()
+        buf[0] = report_id & 0xFF
+        if not self._hid.HidD_GetFeature(self._handle, buf, buf_size):
+            return []
+        return list(bytes(buf))
+
     def close(self) -> None:
         if self._handle:
             self._k32.CloseHandle(self._handle)
@@ -325,6 +361,21 @@ class _HidApiWrapper:
         dev.open_path(path)
         dev.set_nonblocking(True)
         self._dev = dev
+        self.in_len = 0
+        self.out_len = 0
+        self.feat_len = 0
+
+    def set_feature(self, data: bytes) -> bool:
+        try:
+            return self._dev.send_feature_report(data) >= 0
+        except (OSError, IOError):
+            return False
+
+    def get_feature(self, report_id: int, length: int = 65) -> list[int]:
+        try:
+            return list(self._dev.get_feature_report(report_id, length))
+        except (OSError, IOError):
+            return []
 
     def flush(self) -> bool:
         # Non-blocking drain (safe because set_nonblocking(True) was set above).
@@ -548,6 +599,14 @@ class AttackSharkR1Monitor:
         model_code, _event, state, level = parsed
         model_info = XENTA_MODELS.get(model_code)
         tens = model_info[1] if model_info else (model_code == 0x10)
+        # Preserve the configured display_name for Attack Shark R1 (model 0x10);
+        # show the detected model name for other Attack Shark / Xenta mice.
+        if model_code == 0x10:
+            resolved_name = self.display_name
+        elif model_info is not None:
+            resolved_name = model_info[0]
+        else:
+            resolved_name = self.display_name
         agreed = self._prev_frame == self._last_frame
 
         if cable or state in (0x02, 0x03):
@@ -561,7 +620,7 @@ class AttackSharkR1Monitor:
                     self._last_confirmed_pct = level
             return BatteryReading(
                 device_id="attack_shark_r1",
-                name=self.display_name,
+                name=resolved_name,
                 status="ok",
                 percent=self._last_confirmed_pct,
                 charging=self._last_charging,
@@ -592,7 +651,7 @@ class AttackSharkR1Monitor:
                 self._last_full = False
                 return BatteryReading(
                     device_id="attack_shark_r1",
-                    name=self.display_name,
+                    name=resolved_name,
                     status="ok",
                     percent=self._last_confirmed_pct,
                     charging=False,
@@ -608,7 +667,7 @@ class AttackSharkR1Monitor:
         if self._last_confirmed_pct is not None:
             return BatteryReading(
                 device_id="attack_shark_r1",
-                name=self.display_name,
+                name=resolved_name,
                 status="ok",
                 percent=self._last_confirmed_pct,
                 charging=self._last_charging,
@@ -630,7 +689,7 @@ class AttackSharkR1Monitor:
             self._last_full = False
             return BatteryReading(
                 device_id="attack_shark_r1",
-                name=self.display_name,
+                name=resolved_name,
                 status="ok",
                 percent=chosen,
                 charging=False,
@@ -641,11 +700,210 @@ class AttackSharkR1Monitor:
         # Only saw an unconfirmed 100% link-up frame so far: wait for the next poll.
         return BatteryReading(
             device_id="attack_shark_r1",
-            name=self.display_name,
+            name=resolved_name,
             status="asleep",
             percent=self._last_confirmed_pct,
             via=via,
         )
+
+
+# ---- MCHOSE wireless mice (L7 / M7 / A7 / K7 / A5 Ultra, mchose.cpp) ---------
+
+MCHOSE_MOUSE_VID = 0x5253
+MCHOSE_REALTEK_VID = 0x3837
+# Explicit Realtek ODM dongle PIDs so keyboards and the G3 V2 on 0x3837 are not probed.
+MCHOSE_REALTEK_MOUSE_PIDS = (0x100C, 0x100B, 0x100A, 0x1009, 0x1001, 0x1012)
+MCHOSE_A5_ULTRA_VID = 0x0BDA
+MCHOSE_A5_ULTRA_PID = 0x4762
+
+_MCHOSE_MOUSE_CMD_STATUS = 0x06
+_MCHOSE_MOUSE_REPORTS = (0x12, 0x11)
+
+
+def _open_feature_device(path: bytes, debug: bool = False, tag: str = "MCHOSE MOUSE") -> Optional[_WinOverlappedHid | _HidApiWrapper]:
+    """Open HID device for feature reports (dwDesiredAccess=0 on Windows)."""
+    if sys.platform == "win32":
+        try:
+            dev = _WinOverlappedHid(path, feature_only=True)
+            if debug:
+                print(
+                    f"[{tag}] OpenFeature OK (Win32, featLen={dev.feat_len})",
+                    flush=True,
+                )
+            return dev
+        except OSError as exc:
+            if debug:
+                print(f"[{tag}] Win32 feature open failed: {exc}; falling back to hidapi", flush=True)
+    try:
+        dev_api = _HidApiWrapper(path)
+        if debug:
+            print(f"[{tag}] OpenFeature OK (hidapi)", flush=True)
+        return dev_api
+    except (OSError, IOError) as exc:
+        if debug:
+            print(f"[{tag}] hidapi open failed: {exc}", flush=True)
+        return None
+
+
+def _is_a5_ultra(vid: int, pid: int) -> bool:
+    return vid == MCHOSE_A5_ULTRA_VID and pid == MCHOSE_A5_ULTRA_PID
+
+
+def _parse_mchose_mouse_status(
+    r: list[int], report_id: int, vid: int, pid: int
+) -> tuple[int, int, int, int]:
+    """Returns (state, level, charging, flags).
+
+    state: 1 = valid status reply, 0 = valid echo with empty payload (asleep), -1 = invalid.
+    """
+    if len(r) < 13 or r[0] != report_id or r[1] != (_MCHOSE_MOUSE_CMD_STATUS ^ 0xFF):
+        return -1, 0, 0, 0
+    p = [r[2 + i] ^ 0xFF for i in range(11)]
+    if all(b == 0 for b in p):
+        return 0, 0, 0, 0
+    paired_vid = p[0] | (p[1] << 8)
+    model = p[2] | (p[3] << 8)
+    if _is_a5_ultra(vid, pid):
+        if paired_vid not in (0x0001, 0x0BDA) or model != MCHOSE_A5_ULTRA_PID or p[9] > 100:
+            return -1, 0, 0, 0
+        if p[9] == 0:
+            return 0, 0, 0, 0
+    else:
+        # L7 Ultra+ on the shared 5253:1020 receiver reports paired identity 3837:4016.
+        l7_ultra_plus = (
+            vid == MCHOSE_MOUSE_VID
+            and pid == 0x1020
+            and paired_vid == MCHOSE_REALTEK_VID
+            and model == 0x4016
+        )
+        if (
+            paired_vid != vid
+            and not (vid == MCHOSE_REALTEK_VID and paired_vid == 0x41E4)
+            and not l7_ultra_plus
+        ):
+            return -1, 0, 0, 0
+    level = p[9]
+    charging = p[10]
+    flags = p[8]
+    return (1, level, charging, flags) if level <= 100 else (-1, 0, 0, 0)
+
+
+class MchoseMouseReader:
+    """Queries MCHOSE wireless mice (L7 / M7 / A7 / K7 / A5 Ultra) via feature reports."""
+
+    def __init__(self) -> None:
+        self._last_percents: dict[str, int] = {}
+
+    def _poll_product(self, vid: int, pid: int, debug: bool = False) -> Optional[BatteryReading]:
+        colls = [
+            c
+            for c in hid.enumerate(vid, pid)
+            if c.get("usage_page") == 0xFF01 and c.get("usage") == 0x0001
+        ]
+        for c in colls:
+            dev = _open_feature_device(c["path"], debug=debug, tag=f"MCHOSE {vid:04X}:{pid:04X}")
+            if dev is None:
+                continue
+            try:
+                feat_len = dev.feat_len if dev.feat_len > 0 else 65
+                if feat_len < 65:
+                    continue
+                state = -1
+                level = 0
+                charging = 0
+                flags = 0
+                for report_id in _MCHOSE_MOUSE_REPORTS:
+                    if _is_a5_ultra(vid, pid) and report_id != 0x11:
+                        continue
+                    req = bytearray([0xFF] * feat_len)  # inverted zero padding
+                    req[0] = report_id
+                    req[1] = _MCHOSE_MOUSE_CMD_STATUS ^ 0xFF
+                    for attempt in range(5):
+                        if state == 1:
+                            break
+                        if attempt > 0:
+                            time.sleep(0.10)
+                        if not dev.set_feature(bytes(req)):
+                            break
+                        time.sleep(0.12)
+                        r = dev.get_feature(report_id, feat_len)
+                        if not r:
+                            continue
+                        st, lvl, chg, flg = _parse_mchose_mouse_status(r, report_id, vid, pid)
+                        if debug:
+                            preview = " ".join(f"{b:02X}" for b in r[:13])
+                            print(
+                                f"[MCHOSE {vid:04X}:{pid:04X}] rep=0x{report_id:02X} "
+                                f"attempt={attempt + 1} st={st} lvl={lvl} chg={chg} raw={preview}",
+                                flush=True,
+                            )
+                        if st > state:
+                            state, level, charging, flags = st, lvl, chg, flg
+                    if state >= 0:
+                        break
+            finally:
+                dev.close()
+
+            if state < 0:
+                continue
+
+            dev_id = f"mchose_mouse_{pid:04x}"
+            name = (c.get("product_string") or "").strip() or "MCHOSE mouse"
+            if state == 1:
+                pct = _clamp100(level)
+                is_chg = charging != 0
+                self._last_percents[dev_id] = pct
+                return BatteryReading(
+                    device_id=dev_id,
+                    name=name,
+                    status="ok",
+                    percent=pct,
+                    charging=is_chg,
+                    full=(is_chg and pct == 100),
+                    via="USB-кабель" if (flags == 0 and is_chg) else "2.4 ГГц донгл",
+                )
+            return BatteryReading(
+                device_id=dev_id,
+                name=name,
+                status="asleep",
+                percent=self._last_percents.get(dev_id),
+                via="2.4 ГГц донгл",
+            )
+        return None
+
+    def poll(self, debug: bool = False) -> list[BatteryReading]:
+        _ensure_hid()
+        readings: list[BatteryReading] = []
+        claimed: set[tuple[int, int]] = set()
+
+        # 1. All VID 0x5253 products (L7 / M7 / A7 / K7)
+        pids_5253 = sorted({c.get("product_id", 0) for c in hid.enumerate(MCHOSE_MOUSE_VID)})
+        for pid in pids_5253:
+            res = self._poll_product(MCHOSE_MOUSE_VID, pid, debug=debug)
+            if res is not None:
+                readings.append(res)
+                claimed.add((MCHOSE_MOUSE_VID, pid))
+
+        # 2. Explicit Realtek ODM dongle PIDs on VID 0x3837
+        for pid in MCHOSE_REALTEK_MOUSE_PIDS:
+            if (MCHOSE_REALTEK_VID, pid) in claimed:
+                continue
+            res = self._poll_product(MCHOSE_REALTEK_VID, pid, debug=debug)
+            if res is not None:
+                readings.append(res)
+                claimed.add((MCHOSE_REALTEK_VID, pid))
+
+        # 3. MCHOSE A5 Ultra on Realtek VID 0x0BDA:0x4762 (only if product string matches)
+        if (MCHOSE_A5_ULTRA_VID, MCHOSE_A5_ULTRA_PID) not in claimed:
+            a5_colls = hid.enumerate(MCHOSE_A5_ULTRA_VID, MCHOSE_A5_ULTRA_PID)
+            if a5_colls:
+                product = (a5_colls[0].get("product_string") or "").strip().lower()
+                if product in ("a5 ultra", "mchose a5 ultra"):
+                    res = self._poll_product(MCHOSE_A5_ULTRA_VID, MCHOSE_A5_ULTRA_PID, debug=debug)
+                    if res is not None:
+                        readings.append(res)
+
+        return readings
 
 
 # ---- MCHOSE V9 PRO (2.4 GHz dongle: BLK + V9 Pro 2 MC + Turbo fallbacks) -----
@@ -922,11 +1180,12 @@ class MchoseV9ProReader:
         ]
         for c in mc_colls:
             kind, pct, chg = self._query_mc(c["path"], debug=debug)
+            mc_name = (c.get("product_string") or "").strip() or "MCHOSE V9 Pro 2"
             if kind == "level":
                 self._last_percent = pct
                 return BatteryReading(
-                    device_id="mchose_v9_pro",
-                    name="MCHOSE V9 Pro 2",
+                    device_id="mchose_v9_pro_2",
+                    name=mc_name,
                     status="ok",
                     percent=pct,
                     charging=chg,
@@ -935,8 +1194,8 @@ class MchoseV9ProReader:
                 )
             if kind == "off":
                 return BatteryReading(
-                    device_id="mchose_v9_pro",
-                    name="MCHOSE V9 Pro 2",
+                    device_id="mchose_v9_pro_2",
+                    name=mc_name,
                     status="asleep",
                     percent=self._last_percent,
                     via="2.4 ГГц донгл",
@@ -949,15 +1208,17 @@ class MchoseV9ProReader:
                 for c in hid.enumerate(MCHOSE_NEW_VID, pid)
                 if c.get("usage_page") in (0xFF90, 0xFF82) and c.get("usage") == 0x0001
             ]
+            default_name = "MCHOSE V9 Turbo+" if pid == 0x600A else "MCHOSE V9 Turbo"
             for c in turbo_colls:
                 kind, pct, chg, full, opened = self._query_blk(c["path"], debug=debug)
                 if not opened:
                     continue
+                turbo_name = (c.get("product_string") or "").strip() or default_name
                 if kind == "level":
                     self._last_percent = pct
                     return BatteryReading(
-                        device_id="mchose_v9_pro",
-                        name="MCHOSE V9 Turbo",
+                        device_id=f"mchose_v9_turbo_{pid:04x}",
+                        name=turbo_name,
                         status="ok",
                         percent=pct,
                         charging=chg,
@@ -966,8 +1227,8 @@ class MchoseV9ProReader:
                     )
                 if kind == "off":
                     return BatteryReading(
-                        device_id="mchose_v9_pro",
-                        name="MCHOSE V9 Turbo",
+                        device_id=f"mchose_v9_turbo_{pid:04x}",
+                        name=turbo_name,
                         status="asleep",
                         percent=self._last_percent,
                         via="2.4 ГГц донгл",
@@ -981,11 +1242,11 @@ class MchoseV9ProReader:
 
 
 def dump_matching_hid() -> None:
-    """Print all HID interfaces matching Attack Shark (1D57) and MCHOSE (291D/3837)."""
+    """Print all HID interfaces matching Attack Shark (1D57) and MCHOSE (291D/3837/5253/0BDA:4762)."""
     _ensure_hid()
-    print("=== HID-діагностика (VID 1D57, 291D, 3837) ===")
+    print("=== HID-діагностика (VID 1D57, 291D, 3837, 5253, 0BDA:4762) ===")
     found = False
-    for vid in (XENTA_VID, MCHOSE_V9PRO_VID, MCHOSE_NEW_VID):
+    for vid in (XENTA_VID, MCHOSE_V9PRO_VID, MCHOSE_NEW_VID, MCHOSE_MOUSE_VID):
         for c in hid.enumerate(vid):
             found = True
             print(
@@ -994,5 +1255,13 @@ def dump_matching_hid() -> None:
                 f"iface={c.get('interface_number')} "
                 f"product={c.get('product_string')!r}"
             )
+    for c in hid.enumerate(MCHOSE_A5_ULTRA_VID, MCHOSE_A5_ULTRA_PID):
+        found = True
+        print(
+            f"VID=0x{c['vendor_id']:04X} PID=0x{c['product_id']:04X} "
+            f"page=0x{c['usage_page']:04X} usage=0x{c['usage']:04X} "
+            f"iface={c.get('interface_number')} "
+            f"product={c.get('product_string')!r}"
+        )
     if not found:
-        print("Не знайдено жодного пристрою з VID 0x1D57, 0x291D або 0x3837.")
+        print("Не знайдено жодного пристрою з VID 0x1D57, 0x291D, 0x3837, 0x5253 або 0x0BDA:0x4762.")

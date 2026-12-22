@@ -1,8 +1,9 @@
 """Battery Guard — легковажна фонова утиліта для Windows (системний трей + winotify).
 
 Слідкує за зарядом:
-  - Миша Attack Shark R1 (2.4 ГГц донгл, Xenta-протокол, VID 0x1D57)
-  - Навушники MCHOSE V9 PRO (2.4 ГГц донгл, BLK/MC-протокол, VID 0x291D / 0x3837)
+  - Миші Attack Shark / Xenta (2.4 ГГц донгл або кабель, VID 0x1D57)
+  - Миші MCHOSE L7 / M7 / A7 / K7 / A5 Ultra (VID 0x5253 / 0x3837 / 0x0BDA:0x4762)
+  - Навушники MCHOSE V9 PRO / V9 Pro 2 / V9 Turbo (VID 0x291D / 0x3837)
 
 Надсилає сповіщення з коротким звуком при падінні заряду до 15%, 10% і 5%
 (1 раз на кожен поріг, стан скидається при зарядці вище 15%).
@@ -31,6 +32,7 @@ except ImportError:
 from battery_providers import (
     AttackSharkR1Monitor,
     BatteryReading,
+    MchoseMouseReader,
     MchoseV9ProReader,
     dump_matching_hid,
 )
@@ -176,12 +178,13 @@ def create_tray_icon(
 class BatteryGuardApp:
     def __init__(self) -> None:
         self._mouse_monitor = AttackSharkR1Monitor("Attack Shark R1")
+        self._mchose_mouse_reader = MchoseMouseReader()
         self._headset_reader = MchoseV9ProReader("MCHOSE V9 PRO")
         self._alerts = AlertTracker(THRESHOLDS, reset_above=RESET_ABOVE)
 
         self._lock = threading.Lock()
-        self._mouse_reading = BatteryReading("attack_shark_r1", "Attack Shark R1", "disconnected")
-        self._headset_reading = BatteryReading("mchose_v9_pro", "MCHOSE V9 PRO", "disconnected")
+        self._connected_readings: list[BatteryReading] = []
+        self._last_menu_signature: Optional[tuple[tuple[str, str, str], ...]] = None
         self._sound_enabled = True
 
         self._stop_flag = False
@@ -189,20 +192,22 @@ class BatteryGuardApp:
         self._worker: Optional[threading.Thread] = None
         self._icon: Optional[pystray.Icon] = None
 
-    def _mouse_label(self, _item=None) -> str:
-        with self._lock:
-            return f"Миша (Attack Shark R1): {self._mouse_reading.format_short()}"
-
-    def _headset_label(self, _item=None) -> str:
-        with self._lock:
-            return f"Навушники (MCHOSE V9 PRO): {self._headset_reading.format_short()}"
-
     def _build_menu(self) -> pystray.Menu:
-        return pystray.Menu(
+        with self._lock:
+            readings = list(self._connected_readings)
+
+        items: list = [
             pystray.MenuItem(APP_NAME, None, enabled=False),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem(self._mouse_label, None, enabled=False),
-            pystray.MenuItem(self._headset_label, None, enabled=False),
+        ]
+        if readings:
+            for r in readings:
+                label = f"{r.name}: {r.format_short()}"
+                items.append(pystray.MenuItem(label, None, enabled=False))
+        else:
+            items.append(pystray.MenuItem("Немає підключених пристроїв", None, enabled=False))
+
+        items.extend([
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Оновити зараз", self._on_refresh),
             pystray.MenuItem(
@@ -213,7 +218,8 @@ class BatteryGuardApp:
             pystray.MenuItem("Тестове сповіщення", self._on_test_alert),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Вихід", self._on_exit),
-        )
+        ])
+        return pystray.Menu(*items)
 
     def _on_refresh(self, _icon=None, _item=None) -> None:
         self._wake_event.set()
@@ -232,53 +238,67 @@ class BatteryGuardApp:
         self._wake_event.set()
         icon.stop()
 
-    def _update_tray(self, mouse: BatteryReading, headset: BatteryReading) -> None:
+    def _update_tray(self, connected: list[BatteryReading]) -> None:
         if self._icon is None:
             return
 
         levels = [
             r.percent
-            for r in (mouse, headset)
+            for r in connected
             if r.percent is not None and r.status in ("ok", "asleep")
         ]
         min_pct = min(levels) if levels else None
-        any_charging = any(r.charging for r in (mouse, headset) if r.status == "ok")
+        any_charging = any(r.charging for r in connected if r.status == "ok")
 
-        tooltip = (
-            f"{APP_NAME}\n"
-            f"R1: {mouse.format_short()}\n"
-            f"V9 PRO: {headset.format_short()}"
-        )
+        if connected:
+            lines = [APP_NAME] + [f"{r.name}: {r.format_short()}" for r in connected]
+            tooltip = "\n".join(lines)
+        else:
+            tooltip = f"{APP_NAME}\nНемає підключених пристроїв"
+
         # Windows обмежує tooltip трею 127 символами.
         self._icon.title = tooltip[:127]
         self._icon.icon = create_tray_icon(min_pct, any_charging=any_charging)
-        try:
-            self._icon.update_menu()
-        except Exception:
-            pass
+
+        signature = tuple((r.device_id, r.name, r.format_short()) for r in connected)
+        if signature != self._last_menu_signature:
+            self._last_menu_signature = signature
+            try:
+                self._icon.menu = self._build_menu()
+                self._icon.update_menu()
+            except Exception:
+                pass
 
     def _poll_once(self) -> None:
-        try:
-            mouse = self._mouse_monitor.poll()
-        except Exception as exc:
-            mouse = BatteryReading("attack_shark_r1", "Attack Shark R1", "error", detail=str(exc))
+        readings: list[BatteryReading] = []
 
         try:
-            headset = self._headset_reader.poll()
+            readings.append(self._mouse_monitor.poll())
         except Exception as exc:
-            headset = BatteryReading("mchose_v9_pro", "MCHOSE V9 PRO", "error", detail=str(exc))
+            readings.append(BatteryReading("attack_shark_r1", "Attack Shark R1", "error", detail=str(exc)))
+
+        try:
+            readings.extend(self._mchose_mouse_reader.poll())
+        except Exception as exc:
+            readings.append(BatteryReading("mchose_mice", "MCHOSE миша", "error", detail=str(exc)))
+
+        try:
+            readings.append(self._headset_reader.poll())
+        except Exception as exc:
+            readings.append(BatteryReading("mchose_v9_pro", "MCHOSE V9 PRO", "error", detail=str(exc)))
+
+        connected = [r for r in readings if r.status != "disconnected"]
 
         with self._lock:
-            self._mouse_reading = mouse
-            self._headset_reading = headset
+            self._connected_readings = connected
             sound = self._sound_enabled
 
-        for reading in (mouse, headset):
+        for reading in connected:
             triggered_threshold = self._alerts.check(reading)
             if triggered_threshold is not None and reading.percent is not None:
                 send_alert(reading.name, reading.percent, sound_enabled=sound)
 
-        self._update_tray(mouse, headset)
+        self._update_tray(connected)
 
     def _worker_loop(self) -> None:
         while not self._stop_flag:
@@ -312,12 +332,15 @@ def run_debug() -> None:
     dump_matching_hid()
     print("\n=== Зчитування заряду ===")
     mouse_mon = AttackSharkR1Monitor("Attack Shark R1")
+    mchose_mice = MchoseMouseReader()
     headset_reader = MchoseV9ProReader("MCHOSE V9 PRO")
     try:
         mouse = mouse_mon.poll(debug=True)
-        print(f"Attack Shark R1 : {mouse.format_short()} (status={mouse.status}, via={mouse.via})")
+        print(f"{mouse.name:20s}: {mouse.format_short()} (status={mouse.status}, via={mouse.via})")
+        for m in mchose_mice.poll(debug=True):
+            print(f"{m.name:20s}: {m.format_short()} (status={m.status}, via={m.via})")
         headset = headset_reader.poll(debug=True)
-        print(f"MCHOSE V9 PRO   : {headset.format_short()} (status={headset.status}, via={headset.via})")
+        print(f"{headset.name:20s}: {headset.format_short()} (status={headset.status}, via={headset.via})")
     finally:
         mouse_mon.close()
 
