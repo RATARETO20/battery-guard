@@ -5,12 +5,12 @@
 ### Підтримувані пристрої
 
 - **Attack Shark (протокол Xenta, `VID 0x1D57`):**
-  - **Attack Shark R1** *(перевірено наживо)*
+  - **Attack Shark R1** *(перевірено)*
   - X6, X11 / X11 SE / X11 Pro, X8 SE / Plus / Pro, X3 Max, V3 Pro, V6 *(а також сумісні IO Nova SE, Press Play Atlas)*
 - **MCHOSE (миші):**
   - L7 / L7 Pro / L7 Ultra / L7 Ultra+, M7 / M7 Ultra, A7 / A7 Ultra, K7, A5 Ultra
 - **MCHOSE (навушники):**
-  - **MCHOSE V9 PRO** *(перевірено наживо)*
+  - **MCHOSE V9 PRO** *(перевірено)*
   - V9 Pro 2, V9 Turbo / Turbo+
 
 HID-протоколи зчитування перенесені на Python із проєкту [krisgfx9/Wireless-Device-Battery-Monitor](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor).
