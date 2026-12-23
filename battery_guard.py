@@ -30,6 +30,7 @@ except ImportError:
     winsound = None  # type: ignore[assignment]
 
 from battery_providers import (
+    AjazzReader,
     AttackSharkR1Monitor,
     BatteryReading,
     MchoseMouseReader,
@@ -180,6 +181,7 @@ class BatteryGuardApp:
         self._mouse_monitor = AttackSharkR1Monitor("Attack Shark R1")
         self._mchose_mouse_reader = MchoseMouseReader()
         self._headset_reader = MchoseV9ProReader("MCHOSE V9 PRO")
+        self._ajazz_reader = AjazzReader()
         self._alerts = AlertTracker(THRESHOLDS, reset_above=RESET_ABOVE)
 
         self._lock = threading.Lock()
@@ -287,6 +289,11 @@ class BatteryGuardApp:
         except Exception as exc:
             readings.append(BatteryReading("mchose_v9_pro", "MCHOSE V9 PRO", "error", detail=str(exc)))
 
+        try:
+            readings.extend(self._ajazz_reader.poll())
+        except Exception as exc:
+            readings.append(BatteryReading("ajazz_devices", "Ajazz", "error", detail=str(exc)))
+
         connected = [r for r in readings if r.status != "disconnected"]
 
         with self._lock:
@@ -334,6 +341,7 @@ def run_debug() -> None:
     mouse_mon = AttackSharkR1Monitor("Attack Shark R1")
     mchose_mice = MchoseMouseReader()
     headset_reader = MchoseV9ProReader("MCHOSE V9 PRO")
+    ajazz_reader = AjazzReader()
     try:
         mouse = mouse_mon.poll(debug=True)
         print(f"{mouse.name:20s}: {mouse.format_short()} (status={mouse.status}, via={mouse.via})")
@@ -341,6 +349,8 @@ def run_debug() -> None:
             print(f"{m.name:20s}: {m.format_short()} (status={m.status}, via={m.via})")
         headset = headset_reader.poll(debug=True)
         print(f"{headset.name:20s}: {headset.format_short()} (status={headset.status}, via={headset.via})")
+        for a in ajazz_reader.poll(debug=True):
+            print(f"{a.name:20s}: {a.format_short()} (status={a.status}, via={a.via})")
     finally:
         mouse_mon.close()
 

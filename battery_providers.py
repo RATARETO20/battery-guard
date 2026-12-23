@@ -1241,12 +1241,399 @@ class MchoseV9ProReader:
         )
 
 
+# ---- Ajazz wireless mice & headsets (2.4 GHz universal VID/protocol scan) ----
+
+AJAZZ_XCTECH_VID = 0x249A  # e.g. AJ159 / AJ179 2.4 GHz dongles (249A:5C2F)
+AJAZZ_TELINK_VID = 0x248A  # wired/wireless variants (248A:5C2E/5D2E/5E2E)
+AJAZZ_COMPX_VID = 0x3554   # CompX / Beken / WCH 2.4 GHz mice (e.g. AJ199)
+AJAZZ_OEM_VIDS = (0x0C45, 0x3151, 0x25A7)  # Sonix / Royuan / other OEM VIDs
+AJAZZ_SCAN_VIDS = (AJAZZ_XCTECH_VID, AJAZZ_TELINK_VID, AJAZZ_COMPX_VID) + AJAZZ_OEM_VIDS
+
+_AJAZZ_NAME_HINTS = ("ajazz", "nacodex", "nj07")
+_AJAZZ_KB_HINTS = (
+    "keyboard", "ak820", "ak992", "ak873", "ak650",
+    "ak35", "ak680", "ak980", "ak816", "ak966", "ak33",
+)
+
+_COMPX_REPORT_ID = 0x08
+_COMPX_CMD_BATTERY = 0x04
+_COMPX_CHECKSUM_BASE = 0x55
+
+
+def _is_ajazz_keyboard(info: dict, all_colls: Optional[list[dict]] = None) -> bool:
+    """Return True if an interface or product looks like a keyboard (must be ignored)."""
+    if info.get("usage_page") == 0x0001 and info.get("usage") == 0x0006:
+        return True
+    name = (info.get("product_string") or "").strip().lower()
+    if any(k in name for k in _AJAZZ_KB_HINTS):
+        return True
+    if all_colls is not None:
+        has_kb = any(c.get("usage_page") == 0x0001 and c.get("usage") == 0x0006 for c in all_colls)
+        has_mouse_or_audio = any(
+            (c.get("usage_page") == 0x0001 and c.get("usage") == 0x0002)
+            or c.get("usage_page") == 0x000C
+            or c.get("usage_page") in (0xFF90, 0xFF82)
+            for c in all_colls
+        )
+        # Pure keyboard device (no mouse pointer / headset consumer collection).
+        if has_kb and not has_mouse_or_audio:
+            return True
+    return False
+
+
+def _is_ajazz_branded(info: dict) -> bool:
+    name = (info.get("product_string") or "").strip().lower()
+    return any(h in name for h in _AJAZZ_NAME_HINTS)
+
+
+def _parse_compx_battery(r: list[int]) -> tuple[str, Optional[int], bool]:
+    """Parse CompX (VID 0x3554) 0x08/0x04 battery response."""
+    if not r:
+        return "none", None, False
+    # Handle both report-ID-prefixed (08 04 ...) and stripped (04 ...) buffers.
+    offset = 0 if r[0] == _COMPX_REPORT_ID else -1
+    cmd_idx = 1 + offset
+    pct_idx = 6 + offset
+    chg_idx = 7 + offset
+    if cmd_idx < 0 or len(r) <= chg_idx:
+        return "none", None, False
+    if r[cmd_idx] != _COMPX_CMD_BATTERY:
+        return "none", None, False
+    pct = r[pct_idx]
+    if pct > 100:
+        return "none", None, False
+    if pct == 0:
+        return "off", None, False
+    return "level", pct, r[chg_idx] != 0
+
+
+def _parse_xctech_battery(r: list[int]) -> tuple[str, Optional[int], bool]:
+    """Parse XCTECH/Ajazz 33-byte (249A/248A) status reply."""
+    if len(r) < 15:
+        return "none", None, False
+    # Connected flag at [14], battery % at [13], charging flag at [12].
+    connected = r[14]
+    pct = r[13]
+    charging = r[12] != 0
+    if connected == 0 and pct == 0:
+        return "off", None, False
+    if 1 <= pct <= 100:
+        return "level", pct, charging
+    if connected == 0:
+        return "off", None, False
+    return "none", None, False
+
+
+class AjazzReader:
+    """Universal 2.4 GHz battery reader for Ajazz wireless mice and headsets.
+
+    Reuses existing Xenta (0x1D57), BLK (0x55/0x65), and MC (0x55/0xAA) parsers
+    where protocols match, and adds CompX (0x3554) and XCTECH/Telink (0x249A/0x248A)
+    support. Keyboards are strictly filtered out.
+    """
+
+    def __init__(self) -> None:
+        self._last_percents: dict[str, int] = {}
+
+    def _default_name(self, vid: int, pid: int, product_string: str) -> str:
+        clean = (product_string or "").strip()
+        if clean:
+            return clean
+        return f"Ajazz ({vid:04X}:{pid:04X})"
+
+    def _query_compx(self, path: bytes, debug: bool = False) -> tuple[str, Optional[int], bool]:
+        dev = _open_rw_device(path, debug=debug, tag="AJAZZ COMPX")
+        if dev is None:
+            return "none", None, False
+        # [0x08, 0x04, 0x00 * 14, checksum] where checksum = (0x55 - sum(0..15)) & 0xFF = 0x49
+        pkt = bytearray(17)
+        pkt[0] = _COMPX_REPORT_ID
+        pkt[1] = _COMPX_CMD_BATTERY
+        pkt[16] = (_COMPX_CHECKSUM_BASE - sum(pkt[:16])) & 0xFF
+        try:
+            dev.flush()
+            ok, info = dev.write(bytes(pkt), timeout_ms=800)
+            if debug:
+                print(f"[AJAZZ COMPX] write {'OK' if ok else 'FAIL'} (info={info})", flush=True)
+            if not ok:
+                return "none", None, False
+            deadline = time.monotonic() + 1.0
+            while True:
+                left_ms = int((deadline - time.monotonic()) * 1000)
+                if left_ms <= 0:
+                    break
+                resp = dev.read(64, left_ms)
+                if not resp:
+                    break
+                if debug:
+                    print(f"[AJAZZ COMPX] {' '.join(f'{b:02X}' for b in resp[:10])}", flush=True)
+                kind, pct, chg = _parse_compx_battery(resp)
+                if kind != "none":
+                    return kind, pct, chg
+        except (OSError, IOError) as exc:
+            if debug:
+                print(f"[AJAZZ COMPX] I/O error: {exc}", flush=True)
+        finally:
+            dev.close()
+        return "none", None, False
+
+    def _query_xctech(self, path: bytes, debug: bool = False) -> tuple[str, Optional[int], bool]:
+        # Try 33-byte IN/OUT status query first (e.g. 249A:5C2F).
+        dev = _open_rw_device(path, debug=debug, tag="AJAZZ XCTECH")
+        if dev is not None:
+            try:
+                dev.flush()
+                req = bytes([0x00, 0x10]) + bytes(31)
+                ok, info = dev.write(req, timeout_ms=800)
+                if debug:
+                    print(f"[AJAZZ XCTECH] write {'OK' if ok else 'FAIL'} (info={info})", flush=True)
+                if ok:
+                    deadline = time.monotonic() + 1.0
+                    while True:
+                        left_ms = int((deadline - time.monotonic()) * 1000)
+                        if left_ms <= 0:
+                            break
+                        resp = dev.read(64, left_ms)
+                        if not resp:
+                            break
+                        if debug:
+                            print(f"[AJAZZ XCTECH] {' '.join(f'{b:02X}' for b in resp[:16])}", flush=True)
+                        kind, pct, chg = _parse_xctech_battery(resp)
+                        if kind != "none":
+                            return kind, pct, chg
+            except (OSError, IOError) as exc:
+                if debug:
+                    print(f"[AJAZZ XCTECH] I/O error: {exc}", flush=True)
+            finally:
+                dev.close()
+
+        # Fallback: 64-byte feature report [0x05, 0x40, ...] used by some Ajazz firmware.
+        fdev = _open_feature_device(path, debug=debug, tag="AJAZZ FEAT")
+        if fdev is None:
+            return "none", None, False
+        try:
+            if fdev.feat_len and fdev.feat_len < 16:
+                return "none", None, False
+            length = fdev.feat_len if fdev.feat_len > 0 else 64
+            req = bytearray(length)
+            req[0] = 0x05
+            req[1] = 0x40
+            if not fdev.set_feature(bytes(req)):
+                return "none", None, False
+            time.sleep(0.05)
+            r = fdev.get_feature(0x05, length)
+            if debug and r:
+                print(f"[AJAZZ FEAT] {' '.join(f'{b:02X}' for b in r[:12])}", flush=True)
+            if len(r) >= 10 and r[0] == 0x05 and r[1] == 0x40:
+                val = r[9]
+                if val == 0xFF or val == 0:
+                    return "off", None, False
+                if val <= 100:
+                    return "level", val, False
+        except (OSError, IOError) as exc:
+            if debug:
+                print(f"[AJAZZ FEAT] I/O error: {exc}", flush=True)
+        finally:
+            fdev.close()
+        return "none", None, False
+
+    def _query_xenta_push(self, path: bytes, debug: bool = False) -> tuple[str, Optional[int], bool, bool]:
+        """Short non-blocking poll reusing _parse_xenta_frame for Ajazz mice on 0x1D57."""
+        dev: Optional[_WinOverlappedHid | _HidApiWrapper] = None
+        if sys.platform == "win32":
+            try:
+                dev = _WinOverlappedHid(path, read_only=True)
+            except OSError:
+                dev = None
+        if dev is None:
+            try:
+                dev = _HidApiWrapper(path)
+            except (OSError, IOError):
+                return "none", None, False, False
+        try:
+            deadline = time.monotonic() + 2.2
+            while True:
+                left_ms = int((deadline - time.monotonic()) * 1000)
+                if left_ms <= 0:
+                    break
+                raw = dev.read(64, left_ms)
+                if not raw:
+                    break
+                parsed = _parse_xenta_frame(raw)
+                if parsed is None:
+                    continue
+                if debug:
+                    print(f"[AJAZZ XENTA] {' '.join(f'{b:02X}' for b in raw[:5])}", flush=True)
+                model_code, _ev, state, level = parsed
+                model_info = XENTA_MODELS.get(model_code)
+                is_tens = model_info[1] if model_info else (model_code == 0x10)
+                if state == 0x02:
+                    return "level", 100, True, True
+                if state == 0x03:
+                    pct = _clamp100(level * 10) if (is_tens and 1 <= level <= 10) else (level if 1 <= level <= 100 else None)
+                    return "level", pct, True, False
+                if is_tens and 1 <= level <= 10:
+                    return "level", _clamp100(level * 10), False, False
+                if state == 0x01 and 1 <= level <= 100:
+                    return "level", _clamp100(level), False, False
+        except (OSError, IOError):
+            pass
+        finally:
+            dev.close()
+        return "none", None, False, False
+
+    def _query_headset_shared(self, path: bytes, page: int, usage: int, debug: bool = False) -> tuple[str, Optional[int], bool, bool]:
+        """Reuse BLK / MC parsers from MchoseV9ProReader for compatible Ajazz headsets."""
+        helper = MchoseV9ProReader()
+        if page == 0xFF07 and usage == 0x0222:
+            kind, pct, chg = helper._query_mc(path, debug=debug)
+            return kind, pct, chg, (chg and pct == 100)
+        if page in (0xFF90, 0xFF82) and usage == 0x0001:
+            kind, pct, chg, full, _opened = helper._query_blk(path, debug=debug)
+            return kind, pct, chg, full
+        return "none", None, False, False
+
+    def _make_reading(
+        self,
+        vid: int,
+        pid: int,
+        product_string: str,
+        kind: str,
+        pct: Optional[int],
+        charging: bool = False,
+        full: bool = False,
+    ) -> Optional[BatteryReading]:
+        dev_id = f"ajazz_{vid:04x}_{pid:04x}"
+        name = self._default_name(vid, pid, product_string)
+        if kind == "level":
+            if pct is not None:
+                self._last_percents[dev_id] = pct
+            return BatteryReading(
+                device_id=dev_id,
+                name=name,
+                status="ok",
+                percent=pct,
+                charging=charging,
+                full=full,
+                via="2.4 ГГц донгл",
+            )
+        if kind == "off":
+            return BatteryReading(
+                device_id=dev_id,
+                name=name,
+                status="asleep",
+                percent=self._last_percents.get(dev_id),
+                via="2.4 ГГц донгл",
+            )
+        return None
+
+    def poll(self, debug: bool = False) -> list[BatteryReading]:
+        _ensure_hid()
+        readings: list[BatteryReading] = []
+        seen: set[tuple[int, int]] = set()
+
+        # Group all enumerated interfaces by (vid, pid) so we can filter out pure keyboards.
+        by_dev: dict[tuple[int, int], list[dict]] = {}
+        scan_vids = AJAZZ_SCAN_VIDS + (XENTA_VID, MCHOSE_V9PRO_VID, MCHOSE_NEW_VID)
+        for vid in scan_vids:
+            for c in hid.enumerate(vid):
+                pid = c.get("product_id", 0)
+                by_dev.setdefault((vid, pid), []).append(c)
+
+        for (vid, pid), colls in sorted(by_dev.items()):
+            if (vid, pid) in seen:
+                continue
+            # Do not interfere with devices already handled by Attack Shark / MCHOSE readers.
+            if vid == XENTA_VID and pid in XENTA_ALL_PIDS:
+                continue
+            if vid == MCHOSE_V9PRO_VID and pid == MCHOSE_V9PRO_PID:
+                continue
+            if vid == MCHOSE_NEW_VID and pid in (MCHOSE_V9PRO2_PID,) + MCHOSE_V9TURBO_PIDS:
+                continue
+
+            sample = colls[0]
+            # For shared OEM / headset VIDs, require an Ajazz-branded product string.
+            if vid in (XENTA_VID, MCHOSE_V9PRO_VID, MCHOSE_NEW_VID) + AJAZZ_OEM_VIDS:
+                if not any(_is_ajazz_branded(c) for c in colls):
+                    continue
+
+            if _is_ajazz_keyboard(sample, all_colls=colls):
+                if debug:
+                    print(
+                        f"[AJAZZ] Skipping keyboard {vid:04X}:{pid:04X} "
+                        f"product={sample.get('product_string')!r}",
+                        flush=True,
+                    )
+                continue
+
+            product_name = (sample.get("product_string") or "").strip()
+            result: Optional[BatteryReading] = None
+
+            # 1. Xenta push-only protocol (VID 0x1D57, reusing _is_xenta_status_collection / _parse_xenta_frame)
+            if vid == XENTA_VID:
+                for c in colls:
+                    if _is_xenta_status_collection(c):
+                        kind, pct, chg, full = self._query_xenta_push(c["path"], debug=debug)
+                        result = self._make_reading(vid, pid, product_name, kind, pct, chg, full)
+                        if result is not None:
+                            break
+
+            # 2. CompX protocol (VID 0x3554, collection FF02:0002)
+            elif vid == AJAZZ_COMPX_VID:
+                for c in colls:
+                    if c.get("usage_page") == 0xFF02 and c.get("usage") == 0x0002:
+                        kind, pct, chg = self._query_compx(c["path"], debug=debug)
+                        result = self._make_reading(
+                            vid, pid, product_name, kind, pct, chg, (chg and pct == 100)
+                        )
+                        if result is not None:
+                            break
+
+            # 3. Shared headset BLK / MC protocols (FF90/FF82:0001 or FF07:0222)
+            if result is None:
+                for c in colls:
+                    page = c.get("usage_page", 0)
+                    usage = c.get("usage", 0)
+                    if (page in (0xFF90, 0xFF82) and usage == 0x0001) or (page == 0xFF07 and usage == 0x0222):
+                        kind, pct, chg, full = self._query_headset_shared(c["path"], page, usage, debug=debug)
+                        result = self._make_reading(vid, pid, product_name, kind, pct, chg, full)
+                        if result is not None:
+                            break
+
+            # 4. XCTECH / Telink / vendor-page fallback (249A, 248A, and Ajazz-branded OEM dongles)
+            if result is None and vid in (AJAZZ_XCTECH_VID, AJAZZ_TELINK_VID) + AJAZZ_OEM_VIDS:
+                vendor_colls = [
+                    c for c in colls
+                    if c.get("usage_page", 0) >= 0xFF00 or c.get("interface_number") == 2
+                ]
+                # Prefer FF01:0010 / FF01:0001 / FFFF collections first.
+                vendor_colls.sort(
+                    key=lambda c: (
+                        0 if (c.get("usage_page") == 0xFF01 and c.get("usage") == 0x0010) else
+                        1 if c.get("usage_page") in (0xFF01, 0xFFFF) else 2
+                    )
+                )
+                for c in vendor_colls:
+                    kind, pct, chg = self._query_xctech(c["path"], debug=debug)
+                    result = self._make_reading(
+                        vid, pid, product_name, kind, pct, chg, (chg and pct == 100)
+                    )
+                    if result is not None:
+                        break
+
+            if result is not None:
+                readings.append(result)
+                seen.add((vid, pid))
+
+        return readings
+
+
 def dump_matching_hid() -> None:
-    """Print all HID interfaces matching Attack Shark (1D57) and MCHOSE (291D/3837/5253/0BDA:4762)."""
+    """Print all HID interfaces matching Attack Shark, MCHOSE, and Ajazz VIDs."""
     _ensure_hid()
-    print("=== HID-діагностика (VID 1D57, 291D, 3837, 5253, 0BDA:4762) ===")
+    print("=== HID-діагностика (VID 1D57, 291D, 3837, 5253, 0BDA:4762, 249A, 248A, 3554, 0C45, 3151, 25A7) ===")
     found = False
-    for vid in (XENTA_VID, MCHOSE_V9PRO_VID, MCHOSE_NEW_VID, MCHOSE_MOUSE_VID):
+    for vid in (XENTA_VID, MCHOSE_V9PRO_VID, MCHOSE_NEW_VID, MCHOSE_MOUSE_VID) + AJAZZ_SCAN_VIDS:
         for c in hid.enumerate(vid):
             found = True
             print(
@@ -1264,4 +1651,4 @@ def dump_matching_hid() -> None:
             f"product={c.get('product_string')!r}"
         )
     if not found:
-        print("Не знайдено жодного пристрою з VID 0x1D57, 0x291D, 0x3837, 0x5253 або 0x0BDA:0x4762.")
+        print("Не знайдено жодного пристрою з підтримуваними VID.")
