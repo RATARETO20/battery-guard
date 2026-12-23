@@ -12,10 +12,12 @@
 - **MCHOSE (навушники):**
   - **MCHOSE V9 PRO** *(перевірено)*
   - V9 Pro 2, V9 Turbo / Turbo+
+- **Ajazz (миші та навушники, 2.4 ГГц):**
+  - Універсальне сканування за сумісними контролерами та `VID` (`0x249A`, `0x248A`, `0x3554`, `0x0C45`, `0x3151`, `0x25A7`) — клавіатури ігноруються.
 
 HID-протоколи зчитування перенесені на Python із проєкту [krisgfx9/Wireless-Device-Battery-Monitor](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor).
 
-> *Примітка:* наживо на 100% протестовані **Attack Shark R1** та **MCHOSE V9 PRO**. Інші моделі перенесені за тими самими протоколами — якщо ваш пристрій не підхопився, запустіть `BatteryGuard.exe --debug` у терміналі та відкрийте Issue з виводом.
+> *Примітка:* наживо на 100% протестовані **Attack Shark R1** та **MCHOSE V9 PRO**. Інші моделі (зокрема **Ajazz**) підхоплюються за сумісними протоколами — якщо ваш пристрій не відобразився, запустіть `BatteryGuard.exe --debug` у терміналі та відкрийте Issue з виводом.
 
 ## Можливості
 
@@ -49,32 +51,3 @@ HID-протоколи зчитування перенесені на Python і�
 ```powershell
 py -m pip install -r requirements.txt
 py battery_guard.py
-```
-
-### Режим діагностики (`--debug`)
-
-Щоб перевірити, які HID-інтерфейси бачить система та які сирі пакети повертають донгли, запустіть скрипт із прапорцем `--debug`:
-
-```powershell
-py battery_guard.py --debug
-```
-
-У консоль виведуться знайдені пристрої (`VID`/`PID`, `usage_page`/`usage`), сирі кадри `[R1 RAW]` та детальні кроки опитування `[V9 RAW]` із таймаутами для кожного запиту.
-
----
-
-## Самостійна збірка в один `.exe`
-
-Запустіть [build.bat](build.bat) або виконайте команду:
-
-```powershell
-py -m PyInstaller --noconsole --onefile --clean `
-  --name BatteryGuard `
-  --hidden-import=hid `
-  --hidden-import=pystray._win32 `
-  --collect-binaries=hidapi `
-  --collect-all=winotify `
-  battery_guard.py
-```
-
-Готовий файл з'явиться в папці `dist\BatteryGuard.exe`.
